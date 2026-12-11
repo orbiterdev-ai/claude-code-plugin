@@ -113,7 +113,7 @@ const FILE_MUTATION_TOOL_NAMES = new Set([
   'multi_replace_file_content',
 ]);
 
-const HIGH_RISK_MCP_TOOL_VERB = /(?:^|[_.:/-])(?:delete|destroy|drop|truncate|purge|deploy|publish|unpublish|exec|execute|run_sql|sql_exec|send_email|send_message|transfer|charge|refund|pay|revoke|rotate_key|create_token|write_secret|put_secret|push)(?:$|[_.:/-])/i;
+const HIGH_RISK_MCP_TOOL_VERB = /(?:^|[_.:/-])(?:delete|destroy|drop|truncate|purge|deploy|publish|unpublish|mutate|write|exec|execute|run_sql|sql_exec|send|send_email|send_message|transfer|charge|refund|pay|grant|revoke|rotate_key|create_token|write_secret|put_secret|push)(?:$|[_.:/-])/i;
 
 const CREDENTIAL_PATH_PATTERNS = [
   /(?:^|[\s/\\"'=`])\.env(?:\.[a-z0-9_.-]+)?(?=$|[\s/\\"'`,:;])/i,
@@ -1831,7 +1831,11 @@ function classifyToolCall(event) {
     return { risk: 'medium', fastAllow: false, reason: `Shell execution (${toolName || 'shell'})` };
   }
 
-  if (FILE_MUTATION_TOOL_NAMES.has(lowerTool) || lowerTool.includes('patch') || lowerTool.includes('edit') || lowerTool.includes('write')) {
+  const isExternalMcpTool = /^(?:mcp[_.:/-]|call_mcp_tool$)/i.test(toolName) || toolName.includes('__');
+  if (
+    FILE_MUTATION_TOOL_NAMES.has(lowerTool) ||
+    (!isExternalMcpTool && !HIGH_RISK_MCP_TOOL_VERB.test(toolName) && (lowerTool.includes('patch') || lowerTool.includes('edit') || lowerTool.includes('write')))
+  ) {
     const sensitiveTarget = targetPaths.find((p) => containsSensitiveMarker(p));
     const serialized = stableStringify(toolInput);
     if (sensitiveTarget || containsSensitiveMarker(serialized)) {
@@ -1996,6 +2000,39 @@ function extractSqlNullableString(field) {
   return '';
 }
 
+function extractApiErrorMessage(payload, statusCode) {
+  const fallback = statusCode ? `HTTP ${statusCode}` : 'Unknown error';
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    return trimmed || fallback;
+  }
+  if (!isRecord(payload)) {
+    return fallback;
+  }
+  const errField = payload.error;
+  if (typeof errField === 'string' && errField.trim()) {
+    return errField.trim();
+  }
+  if (isRecord(errField)) {
+    const code = typeof errField.code === 'string' ? errField.code.trim() : '';
+    const message =
+      (typeof errField.message === 'string' && errField.message.trim()) ||
+      (typeof errField.detail === 'string' && errField.detail.trim()) ||
+      (typeof errField.error === 'string' && errField.error.trim()) ||
+      '';
+    if (code && message) return `${code}: ${message}`;
+    if (message) return message;
+    if (code) return code;
+  }
+  if (typeof payload.message === 'string' && payload.message.trim()) {
+    return payload.message.trim();
+  }
+  if (typeof payload.detail === 'string' && payload.detail.trim()) {
+    return payload.detail.trim();
+  }
+  return fallback;
+}
+
 function buildApprovalPayload(event, classification, config = {}, env = process.env) {
   const toolName = String(event.tool_name || event.hook_event_name || 'tool');
   const rawInput = event.tool_input ?? {};
@@ -2106,7 +2143,7 @@ async function requestMobileApproval(payload, config, runtimeSecrets = []) {
 
   if (createResp.status === 401 || createResp.status === 403) {
     const serverMsg = redactString(
-      (isRecord(createJson) && (createJson.error || createJson.message)) || `HTTP ${createResp.status}`,
+      extractApiErrorMessage(createJson, createResp.status),
       runtimeSecrets,
     );
     return {
@@ -2116,9 +2153,14 @@ async function requestMobileApproval(payload, config, runtimeSecrets = []) {
   }
 
   if (!createResp.ok || !isRecord(createJson)) {
+    const serverMsg = redactString(
+      extractApiErrorMessage(createJson, createResp.status),
+      runtimeSecrets,
+    );
+    const detail = serverMsg === `HTTP ${createResp.status}` ? serverMsg : `HTTP ${createResp.status}: ${serverMsg}`;
     return {
       status: 'denied',
-      reason: `Orbiter Dev approval creation failed (HTTP ${createResp.status}). Failing closed.`,
+      reason: `Orbiter Dev approval creation failed (${detail}). Failing closed.`,
     };
   }
 
@@ -2165,10 +2207,19 @@ async function requestMobileApproval(payload, config, runtimeSecrets = []) {
       );
 
       if (pollResp.status === 401 || pollResp.status === 403) {
+        let pollErrJson = null;
+        try {
+          const pollErrText = await pollResp.text();
+          pollErrJson = pollErrText ? JSON.parse(pollErrText) : null;
+        } catch {
+          pollErrJson = null;
+        }
+        const pollErrMsg = redactString(extractApiErrorMessage(pollErrJson, pollResp.status), runtimeSecrets);
+        const detail = pollErrMsg === `HTTP ${pollResp.status}` ? pollErrMsg : `HTTP ${pollResp.status}: ${pollErrMsg}`;
         return {
           status: 'denied',
           approvalId,
-          reason: `Orbiter Dev authorization failed while polling (HTTP ${pollResp.status}). Failing closed.`,
+          reason: `Orbiter Dev authorization failed while polling (${detail}). Failing closed.`,
         };
       }
 
@@ -2478,6 +2529,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  HIGH_RISK_MCP_TOOL_VERB,
   MAX_JSON_DEPTH,
   MAX_STDIN_BYTES,
   buildApprovalPayload,
@@ -2485,6 +2537,7 @@ module.exports = {
   containsNullByte,
   containsPathTraversal,
   exceedsMaxDepth,
+  extractApiErrorMessage,
   inspectExecOptions,
   isOrbiterTool,
   isSafeReadOnlyCommand,
